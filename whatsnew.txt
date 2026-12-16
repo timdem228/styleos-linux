@@ -1,0 +1,100 @@
+# StyleOS-Linux 1.1.8
+
+Same release as StyleOS 1.1.8 on Windows, ported to Linux and Termux: the module registry, a much sturdier sandbox for Python modules, a better nano, and a `settings` command. Going through the module code to build the registry on top of it also turned up some real holes in how 1.1.6 and 1.1.7 handled modules - those are fixed here, and they're listed plainly below because you may want to tell people to update.
+
+## Module registry
+
+Modules can now be shared. The server side is a small PHP app that ships separately (`styleapi-server.zip` on the Windows repo, see its `DEPLOY.md`).
+
+```
+module search <text>             find modules
+module info <name>               versions, owner, what permissions it asks for
+module install <name>            install the newest version  (or name@1.2.0)
+module update [name]             update everything you got from the registry
+module reg                       make an account
+module login / logout / whoami
+module push [path]               publish the module in a folder (defaults to the current one)
+```
+
+`module install <something>` still installs from a folder if `<something>` is one; otherwise it's looked up as a name. A path that doesn't exist is reported as a missing folder, not sent over the network.
+
+- **Accounts.** Reading is open to everyone; only publishing needs an account. The first push of a name creates `modules/<name>/` on the server and makes you its owner - nobody else can publish to it. A new version has to be higher than the last one.
+- **Bans.** Each account has a `ban.json` (`{"ban": false}`); set it to `true` and that account can't log in or publish. Bans also apply to the *device*, so a banned person can't just register a new account from the same machine. `php admin/ban.php ban <user>` does both at once.
+- **Your privacy.** To make device bans possible, a hashed device ID is sent when you register, log in and publish: on Linux a SHA-256 of the DMI ids (/sys/class/dmi/id) and the machine-id, on Android (Termux) of the build properties - it can't be turned back into them. `module reg` tells you this and asks first. A device ID is a speed bump, not a lock: a distro reinstall, a VM or a factory reset can change it.
+- **What you download is checked.** HTTPS only (plain http is accepted for localhost, for testing). The archive is checked against a SHA-256 the server states, looked inside before anything is unpacked (file count, size, unsafe paths), and then goes through exactly the same validation and approval prompt as a folder from disk - including "this update asks for a permission it didn't have before".
+- **What you publish is checked.** Registry modules are pure Python (no `.so`, `.pyd`, `.dll`...; native dependencies go in `"requires"` and come from pip). `module push` refuses a folder that contains things that look like secrets (`.env`, `*.pem`, `id_rsa`...) and asks before publishing anything. The server re-checks everything and never unpacks an upload.
+
+## A sandbox for Python modules that's actually enforced
+
+Until now permissions were checked by blocking imports, which a script could walk around by calling `open()` or `os.system` directly. A module now runs under a PEP 578 audit hook that is installed before its first line runs and sits *below* the import system:
+
+- **Files.** A module can read Python itself, its own folder and its data folder, and write only to its data folder. Permissions widen that: `cwd` (the folder you ran it from), `filesystem:read` (read anywhere), `filesystem` (read and write anywhere). Creating symbolic links needs `filesystem`.
+- **Network** needs `network`. **Other programs and native code** (`subprocess`, `os.system`, `ctypes`...) need `process`. GUI toolkits can never be imported.
+- **It can't take it down from the inside.** The usual ways of finding and switching off the hook (`gc`, replacing a function's code, reloading `styleos`, editing the permission variables, removing the import blocker) are blocked or have no effect. If the sandbox can't start, the module doesn't run, rather than running unprotected.
+- **A clean environment.** A module no longer inherits yours - tokens and keys that happen to be in your environment (`GITHUB_TOKEN`, cloud credentials...) simply aren't there. `TEMP`/`TMPDIR` point into the module's data folder.
+- **pip installs wheels only**, with `--target` into StyleOS's own site-packages - never into the system Python (PEP 668 "externally managed" is never fought with). A source package runs arbitrary build code at install time, outside any sandbox; a wheel only runs when the module imports it - inside the sandbox.
+- **OS-level limits, Linux-style.** The module's process gets an address-space cap - RLIMIT_AS via `prlimit` (util-linux), `memory_mb` in `setup.module`, default 1024 MB - and dies with StyleOS (PR_SET_PDEATHSIG), so a killed or crashed StyleOS never leaves an orphaned module behind. On Termux, `pkg install util-linux` gets you the memory cap; without prlimit the Python sandbox still applies and StyleOS says so instead of pretending.
+- **`module selftest`** runs a throw-away module with no permissions that tries to get out (read `/etc/passwd`, write next to itself, spawn a process, open a socket, import tkinter, tamper with the sandbox...) and tells you whether it worked, on *your* machine and *your* Python. Run it after `modules install modules` and again for each Python version you pin.
+
+Requires Python 3.8 or newer. Honest limits: this is a strong seatbelt, not a vault - a determined attacker with a bug in the interpreter or native code can still get out of any in-process sandbox, which is why native code needs `process`. Python doesn't audit `os.stat()`, so a module can still probe which paths exist.
+
+## Security fixes (these affect 1.1.6 and 1.1.7)
+
+All of these needed you to install a hostile module folder, so they weren't remotely exploitable - until the registry existed, which is why they got fixed now.
+
+- **A module's `name` was used as a folder name without checking it.** A `setup.module` with `"name": "../../something"` made `module install` delete and overwrite a folder outside StyleOS's own. Names are now restricted to lowercase letters, digits, `-` and `_`, and the destination is checked to be inside the modules folder (case-sensitively, the way Linux paths work).
+- **A module's `entry` could point anywhere**, including an absolute path, so `module run` could execute a script from outside the module. It must now be a relative `.py` file inside the module.
+- **`requires` went into the pip command line as plain text.** A requirement like `--index-url=http://evil/ x` became extra pip options. Requirements are now checked to be plain package names with an optional version (no URLs, paths, options or spaces) and passed to pip as separate arguments, never through a shell.
+- **Modules inherited your whole environment**, secrets included (see above).
+- **Reinstalling or updating a module deleted its saved data.** The data folder is now kept.
+- **Copying a module followed symbolic links**, so a folder containing a link to somewhere sensitive got that copied in (and a link loop could hang the install). Links are skipped.
+- **`module run hello --flag` dropped `--flag`.** Arguments starting with `-` were being thrown away before reaching the module.
+
+## nano
+
+- **Undo and redo** - `Ctrl+Z` / `Ctrl+Y`, and `Alt+U` / `Alt+E` (real nano's keys, and they work in terminals that grab Ctrl+Z for job control - which on Linux is most of them). Typing a word is one step rather than one per letter; a whole find-and-replace is one step.
+- **Replace** - `Ctrl+R`: find, replace with, then Yes / No / All / Cancel on each match.
+- **Syntax highlighting** for C# (`.cs`), Python (`.py`) and JSON (`.json`, `.module`): keywords, strings, comments, numbers, JSON keys - including block comments and triple-quoted strings that run over many lines. The colours adapt to light and dark themes. It's a hand-written highlighter, not a parser, so it won't get every odd corner of the languages right; very large files (over 20,000 lines) are shown plain.
+- **Auto-indent** - a new line keeps the indentation of the one above, and goes a level deeper after `:` (Python) or `{` / `[`.
+- Find (`Ctrl+W`) now searches forward from the cursor and wraps round, instead of always starting from the next line. A tab is shown as one column so the cursor stays where you expect.
+
+## settings
+
+`settings` opens a menu (arrows, Enter, `R` to reset one, Esc to leave); everything saves the moment you change it. From the command line:
+
+```
+settings                       the menu
+settings list
+settings boot-animation off    logo and spinner while booting
+settings quiet-boot on         hide the kernel module log
+settings boot-speed fast       fast / normal / slow
+settings splash ascii          ascii / image
+settings theme matrix          default, matrix, ocean, amber, mono, light
+settings theme load my.json    your own: { "prompt": "Magenta", "dir": "Cyan", "text": "White", "bg": "Black" }
+settings check-updates off
+settings update-channel beta
+settings hostname styledev
+settings registry-url https://...
+settings reset [setting|all]
+```
+
+F6 debug mode still shows everything, whatever you set.
+
+## Smaller things
+
+- The updater now unpacks a release straight from the bytes it just verified (no archive left in a temp location for something to swap) and uses random temp names.
+- When the registry answers with something that isn't its usual JSON (a hosting firewall's error page, say), the error now says what the server actually replied and which server it was, instead of just "unexpected reply (HTTP 400)". Registry requests also send the multipart boundary without quotes, and a byte-order mark in front of the JSON no longer breaks reading it.
+- `module push` could fail with "setup.module is not valid JSON" for a file the client itself happily installed: the client reads `setup.module` leniently (comments, trailing commas, a byte-order mark, UTF-16), the server's JSON parser is strict. Publishing now uploads a clean rewrite of the validated manifest (strict JSON, UTF-8, no BOM). A `main.py` saved as UTF-16 - which Python can't run at all - is now caught at install/push time with a clear message.
+- `module push` could be refused with a bare "400 Bad Request" by a firewall in front of shared hosting, even though the same upload sent with `curl` went through. Registry requests are now written exactly the way curl writes them. And if something in front of the registry still refuses a file part, the client retries once with the archive sent as an ordinary form field (base64), which the server accepts too.
+- `module list` shows where each module came from and what it can do. `module update` only asks again when an update asks for something it didn't have before, and marks it `[NEW]`.
+
+## Linux/Termux specifics of this port
+
+- OS-level module limits are RLIMIT_AS (via prlimit) + PR_SET_PDEATHSIG instead of the Windows job object; the device ID for registry bans hashes DMI/machine-id (or Android build properties under Termux) instead of WMI.
+- pip installs dependencies with `--target` into StyleOS's own site-packages folder, never into the system Python (PEP 668).
+- `module selftest` checks the things that behave differently here (symlinks, `/etc/passwd`, the PDEATHSIG hand-off).
+
+> [!TIP]
+> [my web](https://timd.site)  
+> [StyleOS for Windows](https://github.com/timdem228/styleos-)  
+> [NOT NOT nikwonder](https://github.com/nikwonder)
