@@ -1,0 +1,7 @@
++ '[' '!' -f port/apply_linux.py ']'
++ sed -i 's|// ImageSharp instead of System.Drawing (GDI+ is Windows-only on .NET 7+).|// ImageSharp instead of GDI+ (Windows-only on .NET 7+).|' port/apply_linux.py
++ python3 port/apply_linux.py
+== styleos-linux 1.1.8 port
+fetched styleos- tag 1.1.8 as win-1.1.8
+synthetic upstream commit: d59605b30d8bd2fe8476c383a829fe65c90aa4cc (branch win-118)
+unexpected conflict set: []
